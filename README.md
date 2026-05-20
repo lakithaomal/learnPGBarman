@@ -1,7 +1,6 @@
 # Learning PostgreSQL HA with Patroni, etcd, and pgBarman
 
-A step-by-step tutorial for building a local 3-node PostgreSQL high-availability
-cluster on your Mac using Multipass. Written for people new to PostgreSQL HA.
+A step-by-step tutorial for building a local 3-node PostgreSQL high-availability cluster on your Mac using Multipass. Written for people new to PostgreSQL HA.
 
 ---
 
@@ -9,14 +8,10 @@ cluster on your Mac using Multipass. Written for people new to PostgreSQL HA.
 
 By the end of this tutorial you will have:
 
-- A **3-node PostgreSQL 18 cluster** that automatically elects a new primary if the
-  current one fails
-- **One synchronous replica** (zero data loss on failover) and **one asynchronous
-  replica** (lower write latency, small data loss risk)
-- A **dedicated etcd cluster** providing the distributed coordination the HA system
-  needs to make safe decisions
-- A **pgBarman backup server** taking continuous backups and enabling point-in-time
-  recovery to any moment in the past
+- A **3-node PostgreSQL 18 cluster** that automatically elects a new primary if the current one fails
+- **One synchronous replica** (zero data loss on failover) and **one asynchronous replica** (lower write latency, small data loss risk)
+- A **dedicated etcd cluster** providing the distributed coordination the HA system needs to make safe decisions
+- A **pgBarman backup server** taking continuous backups and enabling point-in-time recovery to any moment in the past
 
 All of this runs locally on your Mac inside lightweight Ubuntu VMs.
 
@@ -43,26 +38,17 @@ All of this runs locally on your Mac inside lightweight Ubuntu VMs.
 
 ## 1. Core Concepts
 
-Read this section before touching a terminal. Understanding the "why" makes every
-config file make sense.
+Read this section before touching a terminal. Understanding the "why" makes every config file make sense.
 
 ### 1.1 Why does PostgreSQL need HA at all?
 
-A single PostgreSQL server is a single point of failure. If the server crashes,
-goes offline, or runs out of disk, your database is unavailable until you manually
-fix it. High availability means the system can detect that failure and automatically
-promote a replica to primary — usually in under 30 seconds — with no human
-intervention.
+A single PostgreSQL server is a single point of failure. If the server crashes, goes offline, or runs out of disk, your database is unavailable until you manually fix it. High availability means the system can detect that failure and automatically promote a replica to primary — usually in under 30 seconds — with no human intervention.
 
 ### 1.2 What is replication?
 
-PostgreSQL writes every change to a **Write-Ahead Log (WAL)** before applying it to
-the actual data files. This is for crash safety — if the server dies mid-write, the
-WAL lets it replay incomplete transactions on restart.
+PostgreSQL writes every change to a **Write-Ahead Log (WAL)** before applying it to the actual data files. This is for crash safety — if the server dies mid-write, the WAL lets it replay incomplete transactions on restart.
 
-Replication works by streaming that same WAL to replica servers. Each replica applies
-the WAL it receives, keeping its data in sync with the primary. If the primary dies,
-a replica that has received all the WAL can be promoted to become the new primary.
+Replication works by streaming that same WAL to replica servers. Each replica applies the WAL it receives, keeping its data in sync with the primary. If the primary dies, a replica that has received all the WAL can be promoted to become the new primary.
 
 ```
 Primary ──WAL stream──► Replica 1 (sync)
@@ -73,52 +59,29 @@ Primary ──WAL stream──► Replica 1 (sync)
 
 This is a trade-off between **data safety** and **write speed**.
 
-**Asynchronous (default):**
-The primary writes the WAL and immediately tells the client "committed". The replica
-gets the WAL in the background. If the primary dies at the worst moment, the replica
-might be a few transactions behind — that data is lost. Writes are fast because the
-client doesn't wait.
+**Asynchronous (default):** The primary writes the WAL and immediately tells the client "committed". The replica gets the WAL in the background. If the primary dies at the worst moment, the replica might be a few transactions behind — that data is lost. Writes are fast because the client doesn't wait.
 
-**Synchronous:**
-The primary writes the WAL and waits for the replica to confirm it received and wrote
-it before telling the client "committed". No data loss is possible on failover. But
-every write now takes at least one network round-trip longer.
+**Synchronous:** The primary writes the WAL and waits for the replica to confirm it received and wrote it before telling the client "committed". No data loss is possible on failover. But every write now takes at least one network round-trip longer.
 
-In our cluster: **pg2 is synchronous** (data safety), **pg3 is asynchronous**
-(read offload without impacting write latency).
+In our cluster: **pg2 is synchronous** (data safety), **pg3 is asynchronous** (read offload without impacting write latency).
 
 ### 1.4 What is Patroni?
 
-Patroni is a Python daemon that runs alongside PostgreSQL on every node. It does
-three things:
+Patroni is a Python daemon that runs alongside PostgreSQL on every node. It does three things:
 
-1. **Manages PostgreSQL** — starts it, stops it, and configures it. You never run
-   `pg_ctl` directly; you talk to Patroni.
-2. **Monitors the cluster** — each Patroni checks etcd (see below) on every loop to
-   understand who is the current leader.
-3. **Runs elections** — when the primary disappears, the replicas use etcd to safely
-   elect a new primary without two nodes both thinking they are primary
-   ("split-brain").
+1. **Manages PostgreSQL** — starts it, stops it, and configures it. You never run `pg_ctl` directly; you talk to Patroni.
+2. **Monitors the cluster** — each Patroni checks etcd (see below) on every loop to understand who is the current leader.
+3. **Runs elections** — when the primary disappears, the replicas use etcd to safely elect a new primary without two nodes both thinking they are primary ("split-brain").
 
 ### 1.5 What is etcd?
 
-etcd is a distributed key-value store. Patroni uses it as a **Distributed
-Configuration Store (DCS)** — a shared source of truth that all nodes can read and
-write.
+etcd is a distributed key-value store. Patroni uses it as a **Distributed Configuration Store (DCS)** — a shared source of truth that all nodes can read and write.
 
-The critical key in etcd is the **leader key**. Only the primary holds it.
-The primary must renew it every few seconds (the TTL). If the primary stops renewing
-(because it crashed, lost network, etc.), the key expires and a replica can grab it
-and promote itself.
+The critical key in etcd is the **leader key**. Only the primary holds it. The primary must renew it every few seconds (the TTL). If the primary stops renewing (because it crashed, lost network, etc.), the key expires and a replica can grab it and promote itself.
 
-This is how Patroni prevents split-brain: two nodes cannot both hold the same etcd
-key simultaneously. etcd guarantees this using the **Raft consensus algorithm** across
-its own 3-node cluster.
+This is how Patroni prevents split-brain: two nodes cannot both hold the same etcd key simultaneously. etcd guarantees this using the **Raft consensus algorithm** across its own 3-node cluster.
 
-**Why separate etcd nodes?**
-If etcd runs on the same VM as PostgreSQL, a kernel panic or OOM on a PG node takes
-out both a Postgres instance and an etcd member at once. Separate etcd nodes mean
-the coordination layer survives PostgreSQL failures independently.
+**Why separate etcd nodes?** If etcd runs on the same VM as PostgreSQL, a kernel panic or OOM on a PG node takes out both a Postgres instance and an etcd member at once. Separate etcd nodes mean the coordination layer survives PostgreSQL failures independently.
 
 ### 1.6 What is pgBarman?
 
@@ -126,11 +89,9 @@ pgBarman (Backup and Recovery Manager) is a dedicated backup server. It:
 
 - Continuously **streams WAL** from the primary into its own archive
 - Periodically takes a **base backup** (a full copy of the data directory)
-- Lets you **restore to any point in time** by replaying WAL up to a target
-  timestamp or transaction ID
+- Lets you **restore to any point in time** by replaying WAL up to a target timestamp or transaction ID
 
-A base backup alone only gets you to the moment the backup finished. WAL archiving
-fills the gap between backups, giving you **Point-in-Time Recovery (PITR)**.
+A base backup alone only gets you to the moment the backup finished. WAL archiving fills the gap between backups, giving you **Point-in-Time Recovery (PITR)**.
 
 ```
 base backup ──── WAL ──── WAL ──── WAL ──── now
@@ -180,8 +141,7 @@ multipass version
 # multipass  1.x.x
 ```
 
-You need at least **14 GB of free RAM** and **100 GB of free disk** to run all 7 VMs
-comfortably. If you're short on RAM, reduce `--memory` on the etcd VMs to `512M`.
+You need at least **14 GB of free RAM** and **100 GB of free disk** to run all 7 VMs comfortably. If you're short on RAM, reduce `--memory` on the etcd VMs to `512M`.
 
 ### What you should already know
 
@@ -189,8 +149,7 @@ comfortably. If you're short on RAM, reduce `--memory` on the etcd VMs to `512M`
 - What a process and a service are
 - What an IP address and a port are
 
-You do **not** need to know PostgreSQL internals before starting — this tutorial
-explains everything as you go.
+You do **not** need to know PostgreSQL internals before starting — this tutorial explains everything as you go.
 
 ---
 
@@ -284,8 +243,7 @@ pg2     Running  192.168.64.14   Ubuntu 24.04 LTS
 pg3     Running  192.168.64.15   Ubuntu 24.04 LTS
 ```
 
-**Important:** Set these as shell variables now. You will use them throughout the
-tutorial. Substitute your actual IPs:
+**Important:** Set these as shell variables now. You will use them throughout the tutorial. Substitute your actual IPs:
 
 ```bash
 ETCD1=192.168.64.10
@@ -297,8 +255,7 @@ PG3=192.168.64.15
 BARMAN=192.168.64.16
 ```
 
-> These variables only live in your current terminal session. If you close and reopen
-> your terminal, set them again before continuing.
+> These variables only live in your current terminal session. If you close and reopen your terminal, set them again before continuing.
 
 ---
 
@@ -306,10 +263,7 @@ BARMAN=192.168.64.16
 
 ### 5.1 What we're doing
 
-We're creating a 3-member etcd cluster where all members know about each other from
-the start (`initial-cluster`). etcd uses the Raft algorithm to elect a leader among
-itself and keep its data consistent. You need an **odd number** of members so a
-majority vote is always possible:
+We're creating a 3-member etcd cluster where all members know about each other from the start (`initial-cluster`). etcd uses the Raft algorithm to elect a leader among itself and keep its data consistent. You need an **odd number** of members so a majority vote is always possible:
 - 3 members → tolerates 1 failure (2 of 3 still form a majority)
 - 5 members → tolerates 2 failures
 
@@ -325,10 +279,7 @@ sudo apt-get install -y etcd-server etcd-client
 
 ### 5.3 Configure etcd
 
-Each node needs a config file that tells it:
-- Its own name and addresses
-- The addresses of all other members
-- That this is a brand-new cluster (`initial-cluster-state: new`)
+Each node needs a config file that tells it its own name and addresses, the addresses of all other members, and that this is a brand-new cluster (`initial-cluster-state: new`).
 
 Create `/etc/etcd/etcd.conf.yml` on **etcd1**:
 
@@ -400,9 +351,7 @@ echo 'ETCD_CONFIG_FILE=/etc/etcd/etcd.conf.yml' | sudo tee -a /etc/default/etcd
 
 ### 5.5 Start etcd
 
-The three members need to start **within a short window of each other** because etcd
-waits for the initial quorum before accepting writes. Start them as close to
-simultaneously as you can:
+The three members need to start **within a short window of each other** because etcd waits for the initial quorum before accepting writes. Start them as close to simultaneously as you can:
 
 ```bash
 # Run on etcd1, etcd2, etcd3 — do these roughly at the same time
@@ -434,12 +383,9 @@ def456, started, etcd2, http://192.168.64.11:2380, http://192.168.64.11:2379, fa
 ghi789, started, etcd3, http://192.168.64.12:2380, http://192.168.64.12:2379, false
 ```
 
-All three should show `started`. If any show `unstarted`, check `journalctl -u etcd`
-on that node for errors.
+All three should show `started`. If any show `unstarted`, check `journalctl -u etcd` on that node for errors.
 
-> **What just happened?** The three etcd nodes discovered each other, ran a Raft
-> election to choose an internal leader, and are now ready to store keys. Patroni
-> will use this cluster as its coordination layer.
+> **What just happened?** The three etcd nodes discovered each other, ran a Raft election to choose an internal leader, and are now ready to store keys. Patroni will use this cluster as its coordination layer.
 
 ---
 
@@ -449,8 +395,7 @@ Run the following on **pg1, pg2, and pg3** (all three PG nodes).
 
 ### 6.1 Add the official PostgreSQL apt repository
 
-Ubuntu's default repos may not have PostgreSQL 18 yet. The PostgreSQL Global
-Development Group (PGDG) provides official packages:
+Ubuntu's default repos may not have PostgreSQL 18 yet. The PostgreSQL Global Development Group (PGDG) provides official packages:
 
 ```bash
 sudo apt-get install -y curl ca-certificates
@@ -493,17 +438,14 @@ sudo apt-get install -y \
 
 ### 6.3 Disable the default PostgreSQL service
 
-The `postgresql-18` package automatically starts PostgreSQL and creates a default
-cluster. We need to stop and disable this because **Patroni will manage PostgreSQL**
-from now on. If you leave the default service running, Patroni will conflict with it.
+The `postgresql-18` package automatically starts PostgreSQL and creates a default cluster. We need to stop and disable this because **Patroni will manage PostgreSQL** from now on. If you leave the default service running, Patroni will conflict with it.
 
 ```bash
 sudo systemctl stop postgresql
 sudo systemctl disable postgresql
 ```
 
-Also remove the data directory that the default init created — Patroni will create
-a fresh one during bootstrap:
+Also remove the data directory that the default init created — Patroni will create a fresh one during bootstrap:
 
 ```bash
 sudo rm -rf /var/lib/postgresql/18/main
@@ -517,14 +459,10 @@ sudo rm -rf /var/lib/postgresql/18/main
 
 Patroni has one YAML config file per node. It has four main sections:
 
-- **`scope` / `name`** — the cluster name (same on all nodes) and this node's
-  unique name
+- **`scope` / `name`** — the cluster name (same on all nodes) and this node's unique name
 - **`etcd3`** — how to connect to the etcd cluster
-- **`bootstrap`** — instructions for initializing a brand-new cluster: what `initdb`
-  flags to use, what `pg_hba.conf` entries to add, what users to create, and what
-  PostgreSQL parameters to set in etcd (these apply cluster-wide)
-- **`postgresql`** — this node's local PostgreSQL settings: data directory, listen
-  address, authentication credentials
+- **`bootstrap`** — instructions for initializing a brand-new cluster: what `initdb` flags to use, what `pg_hba.conf` entries to add, what users to create, and what PostgreSQL parameters to set in etcd (these apply cluster-wide)
+- **`postgresql`** — this node's local PostgreSQL settings: data directory, listen address, authentication credentials
 
 ### 7.2 Create the config on pg1
 
@@ -618,8 +556,7 @@ EOF
 
 ### 7.3 Create the config on pg2
 
-pg2 is the **sync replica** — it has `nosync: false` in its tags, making it eligible
-to be chosen as the synchronous standby:
+pg2 is the **sync replica** — it has `nosync: false` in its tags, making it eligible to be chosen as the synchronous standby:
 
 ```bash
 # On pg2
@@ -711,8 +648,7 @@ EOF
 
 ### 7.4 Create the config on pg3
 
-pg3 is the **async replica** — `nosync: true` permanently excludes it from being
-chosen as the synchronous standby:
+pg3 is the **async replica** — `nosync: true` permanently excludes it from being chosen as the synchronous standby:
 
 ```bash
 # On pg3
@@ -864,8 +800,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable patroni
 ```
 
-> The unit has no `Requires=etcd.service` because etcd is on different machines.
-> Patroni will keep retrying its etcd connection until it succeeds.
+> The unit has no `Requires=etcd.service` because etcd is on different machines. Patroni will keep retrying its etcd connection until it succeeds.
 
 ### 8.2 Start pg1 first
 
@@ -952,10 +887,7 @@ Notice:
 - pg3 is `Replica` — it's async because of `nosync: true`
 - `TL` is the **timeline** — it increments with every failover. We're at 1.
 
-> **What just happened?** Patroni stored the cluster topology in etcd. When it saw
-> `synchronous_mode: true` and found pg2 eligible (nosync: false), it set
-> `synchronous_standby_names = 'pg2'` on the primary. PostgreSQL is now waiting for
-> pg2's acknowledgement on every commit.
+> **What just happened?** Patroni stored the cluster topology in etcd. When it saw `synchronous_mode: true` and found pg2 eligible (nosync: false), it set `synchronous_standby_names = 'pg2'` on the primary. PostgreSQL is now waiting for pg2's acknowledgement on every commit.
 
 ---
 
@@ -1039,14 +971,11 @@ You should see the row on both replicas. That confirms streaming replication is 
 
 ### 10.1 What Barman needs
 
-Barman needs two types of access to the primary:
+Barman needs three types of access to the primary:
 
-1. **A database connection** (via `conninfo`) — to run `pg_basebackup` and check
-   server status
-2. **A streaming replication connection** (via `streaming_conninfo`) — to stream WAL
-   continuously
-3. **SSH access** (postgres user → barman user and back) — for file transport during
-   backup and restore
+1. **A database connection** (via `conninfo`) — to run `pg_basebackup` and check server status
+2. **A streaming replication connection** (via `streaming_conninfo`) — to stream WAL continuously
+3. **SSH access** (postgres user → barman user and back) — for file transport during backup and restore
 
 ### 10.2 Install Barman
 
@@ -1059,9 +988,7 @@ sudo apt-get install -y barman barman-cli postgresql-client-18
 
 ### 10.3 Set up SSH keys
 
-Barman needs passwordless SSH from the `barman` OS user to the `postgres` OS user
-on each PG node — and back. This is used for `pg_basebackup` file transfer and for
-the `archive_command` to push WAL files.
+Barman needs passwordless SSH from the `barman` OS user to the `postgres` OS user on each PG node — and back. This is used for `pg_basebackup` file transfer and for the `archive_command` to push WAL files.
 
 **Step 1 — Generate Barman's key (on the barman VM, as barman user):**
 
@@ -1124,13 +1051,11 @@ sudo -u barman ssh postgres@${PG1} "psql -c 'SELECT 1'"
 sudo -u postgres ssh barman@${BARMAN} "barman --version"
 ```
 
-If either test prompts for a password, recheck that the keys are in the right
-`authorized_keys` file under the right user's home directory.
+If either test prompts for a password, recheck that the keys are in the right `authorized_keys` file under the right user's home directory.
 
-### 10.4 Add the /etc/hosts entry on the barman node
+### 10.4 Add the /etc/hosts entry on each PG node
 
-The `archive_command` in Patroni's config calls `barman-wal-archive barman ...` —
-the word `barman` here is a hostname. Add it to `/etc/hosts` on every PG node:
+The `archive_command` in Patroni's config calls `barman-wal-archive barman ...` — the word `barman` here is a hostname. Add it to `/etc/hosts` on every PG node:
 
 ```bash
 # On pg1, pg2, and pg3
@@ -1242,11 +1167,7 @@ This creates the replication slot on the primary and starts the WAL streamer.
 barman receive-wal pg-ha-cluster &
 ```
 
-This process runs in the background, streaming WAL from the primary into
-`/var/lib/barman/pg-ha-cluster/streaming/`.
-
-In production this is managed by `barman cron` (run from a crontab every minute).
-For now, backgrounding it manually is fine.
+This process runs in the background, streaming WAL from the primary into `/var/lib/barman/pg-ha-cluster/streaming/`. In production this is managed by `barman cron` (run from a crontab every minute). For now, backgrounding it manually is fine.
 
 ### 11.3 Take the first base backup
 
@@ -1254,9 +1175,7 @@ For now, backgrounding it manually is fine.
 barman backup pg-ha-cluster
 ```
 
-This runs `pg_basebackup` on the primary and copies the entire data directory to
-`/var/lib/barman/pg-ha-cluster/base/`. Depending on database size this takes
-30 seconds to a few minutes.
+This runs `pg_basebackup` on the primary and copies the entire data directory to `/var/lib/barman/pg-ha-cluster/base/`. Depending on database size this takes 30 seconds to a few minutes.
 
 When it completes:
 
@@ -1281,9 +1200,7 @@ barman check pg-ha-cluster
 barman show-backup pg-ha-cluster latest
 ```
 
-This shows the backup's start LSN, stop LSN, timeline, and which WAL files are needed
-for a recovery. The combination of the base backup plus WAL files between the backup's
-stop LSN and now is what enables PITR.
+This shows the backup's start LSN, stop LSN, timeline, and which WAL files are needed for a recovery. The combination of the base backup plus WAL files between the backup's stop LSN and now is what enables PITR.
 
 ---
 
@@ -1300,20 +1217,17 @@ When the primary (pg1) disappears:
 5. pg2 becomes the new primary on a new timeline (TL 2)
 6. pg3 follows pg2 as its new upstream
 
-Patroni prefers to promote the **sync replica** (pg2) because it is guaranteed to
-have all committed transactions.
+Patroni prefers to promote the **sync replica** (pg2) because it is guaranteed to have all committed transactions.
 
 ### 12.2 Test a graceful switchover
 
-A switchover is a planned handover — the current leader steps down gracefully. No
-data loss, minimal downtime.
+A switchover is a planned handover — the current leader steps down gracefully. No data loss, minimal downtime.
 
 ```bash
 patronictl -c /etc/patroni/config.yml switchover pg-ha-cluster
 ```
 
-Patroni will ask which node to switch to. Press Enter to accept the default (pg2)
-or type a node name.
+Patroni will ask which node to switch to. Press Enter to accept the default (pg2) or type a node name.
 
 Watch the cluster change:
 
@@ -1338,8 +1252,7 @@ You'll see:
 +--------+-------------------+--------------+---------+----+-----------+
 ```
 
-Notice that pg1 is now the `Sync Standby` because it has `nosync: false`. Patroni
-reassigned the sync role automatically.
+Notice that pg1 is now the `Sync Standby` because it has `nosync: false`. Patroni reassigned the sync role automatically.
 
 ### 12.3 Test an unplanned failover (simulate a crash)
 
@@ -1373,22 +1286,18 @@ After about 30 seconds (the ttl) you'll see pg2 promote itself:
 +--------+-------------------+--------------+---------+----+-----------+
 ```
 
-pg1 disappears from the list because its Patroni is dead.
-
-Restart pg1 and watch it rejoin:
+pg1 disappears from the list because its Patroni is dead. Restart pg1 and watch it rejoin:
 
 ```bash
 # On pg1
 sudo systemctl start patroni
 ```
 
-Patroni will detect that it's on an old timeline, run `pg_rewind` to sync it up to
-the new primary's state, and rejoin as a replica.
+Patroni will detect that it's on an old timeline, run `pg_rewind` to sync it up to the new primary's state, and rejoin as a replica.
 
 ### 12.4 Update Barman after failover
 
-Barman's config still points at pg1 as the primary. Update it to point at the new
-primary (pg2):
+Barman's config still points at pg1 as the primary. Update it to point at the new primary (pg2):
 
 ```bash
 # On barman — update conninfo to the new primary
@@ -1397,10 +1306,7 @@ sudo systemctl reload barman
 barman check pg-ha-cluster
 ```
 
-> In production you would put an HAProxy VIP in front of the PG nodes and point
-> Barman at that instead. Patroni exposes a REST endpoint on port 8008 that returns
-> HTTP 200 on the primary and HTTP 503 on replicas — HAProxy uses this for health
-> checks.
+> In production you would put an HAProxy VIP in front of the PG nodes and point Barman at that instead. Patroni exposes a REST endpoint on port 8008 that returns HTTP 200 on the primary and HTTP 503 on replicas — HAProxy uses this for health checks.
 
 ---
 
@@ -1408,8 +1314,7 @@ barman check pg-ha-cluster
 
 ### 13.1 Create some test data with timestamps
 
-On the current primary, create a table and insert rows with timestamps so you can
-verify PITR:
+On the current primary, create a table and insert rows with timestamps so you can verify PITR:
 
 ```bash
 sudo -u postgres psql << 'EOF'
@@ -1441,8 +1346,7 @@ INSERT INTO pitr_test (event) VALUES ('after backup — row 3 (this will be lost
 EOF
 ```
 
-Note the `recovery_target_time` output — you will use it to recover to just before
-the last row.
+Note the `recovery_target_time` output — you will use it to recover to just before the last row.
 
 ### 13.2 Restore a node to a point in time
 
@@ -1468,9 +1372,7 @@ barman recover pg-ha-cluster BACKUP_ID /var/lib/postgresql/18/main \
   --target-time "2026-05-20 14:35:00"
 ```
 
-Barman copies the base backup to pg3, then writes a `recovery_signal` file and a
-`postgresql.auto.conf` with the recovery target. When PostgreSQL starts, it replays
-WAL up to the target time and stops.
+Barman copies the base backup to pg3, then writes a `recovery_signal` file and a `postgresql.auto.conf` with the recovery target. When PostgreSQL starts, it replays WAL up to the target time and stops.
 
 ```bash
 # On pg3 — start PostgreSQL standalone (not through Patroni, just to verify)
@@ -1485,9 +1387,7 @@ sudo -u postgres /usr/lib/postgresql/18/bin/pg_ctl \
   -D /var/lib/postgresql/18/main stop
 ```
 
-To return pg3 to the live cluster, start Patroni — it will wipe the restored data
-and re-clone from the current primary (this is correct behavior, the PITR was just
-for verification):
+To return pg3 to the live cluster, start Patroni — it will wipe the restored data and re-clone from the current primary (this is correct behavior, the PITR was just for verification):
 
 ```bash
 sudo systemctl start patroni
@@ -1501,11 +1401,9 @@ sudo systemctl start patroni
 
 **Symptom:** `etcdctl endpoint health` shows unhealthy or times out.
 
-**Cause:** All 3 nodes did not start within the initial election timeout of each
-other when `initial-cluster-state: new`.
+**Cause:** All 3 nodes did not start within the initial election timeout of each other when `initial-cluster-state: new`.
 
-**Fix:** Stop etcd on all 3 nodes, delete the data directory, and start them again
-simultaneously:
+**Fix:** Stop etcd on all 3 nodes, delete the data directory, and start them again simultaneously:
 ```bash
 sudo systemctl stop etcd
 sudo rm -rf /var/lib/etcd
@@ -1532,8 +1430,7 @@ sudo chmod 700 /var/lib/postgresql/18/main
 
 **Symptom:** `patronictl list` shows pg2 as `Replica`, not `Sync Standby`.
 
-**Cause:** Either `synchronous_mode: true` was not applied to the DCS, or pg2 has
-`nosync: true` in its tags.
+**Cause:** Either `synchronous_mode: true` was not applied to the DCS, or pg2 has `nosync: true` in its tags.
 
 **Check what's in etcd:**
 ```bash
@@ -1567,8 +1464,7 @@ sudo -u barman barman receive-wal --create-slot pg-ha-cluster
 
 **Symptom:** PostgreSQL logs show `barman-wal-archive` returning exit code 1.
 
-**Cause:** The `postgres` user on the PG node has never SSH'd to the barman host,
-so the host key is unknown.
+**Cause:** The `postgres` user on the PG node has never SSH'd to the barman host, so the host key is unknown.
 
 **Fix:** On each PG node as the postgres user:
 ```bash
@@ -1583,8 +1479,7 @@ sudo -u postgres ssh-keyscan -H ${BARMAN} >> /var/lib/postgresql/.ssh/known_host
 
 **Cause:** `/etc/barman.d/pg-ha-cluster.conf` still points at the old primary's IP.
 
-**Fix:** Update `conninfo`, `streaming_conninfo`, and `ssh_command` to the new
-primary's IP, then reload:
+**Fix:** Update `conninfo`, `streaming_conninfo`, and `ssh_command` to the new primary's IP, then reload:
 ```bash
 sudo systemctl reload barman
 barman switch-wal pg-ha-cluster   # force WAL switch to kick-start streaming
@@ -1594,17 +1489,11 @@ barman switch-wal pg-ha-cluster   # force WAL switch to kick-start streaming
 
 ### pg_rewind fails when a former primary tries to rejoin
 
-**Symptom:** Patroni logs show `pg_rewind: target server needs to use either
-data checksums or "wal_log_hints"`.
+**Symptom:** Patroni logs show `pg_rewind: target server needs to use either data checksums or "wal_log_hints"`.
 
-**Cause:** The cluster was initialized without `data-checksums`.
+**Cause:** The cluster was initialized without `data-checksums`. The `initdb` section in our Patroni config already includes `- data-checksums`, so this only bites you if the cluster was bootstrapped before this setting was added.
 
-**Prevention:** The `initdb` section in our Patroni config already includes
-`- data-checksums`. This only bites you if the cluster was bootstrapped before
-this setting was added.
-
-**Fix for existing clusters:** You would need to rebuild from scratch with checksums
-enabled, or enable `wal_log_hints = on` in postgresql.conf and restart.
+**Fix for existing clusters:** You would need to rebuild from scratch with checksums enabled, or enable `wal_log_hints = on` in postgresql.conf and restart.
 
 ---
 
@@ -1612,22 +1501,12 @@ enabled, or enable `wal_log_hints = on` in postgresql.conf and restart.
 
 Now that the cluster is running, here are good next topics to explore:
 
-**HAProxy in front of PostgreSQL** — Add a load balancer so application connections
-always find the primary automatically. Patroni's REST API on port 8008 returns
-`HTTP 200` on the primary and `HTTP 503` on replicas, making HAProxy health checks
-trivial.
+**HAProxy in front of PostgreSQL** — Add a load balancer so application connections always find the primary automatically. Patroni's REST API on port 8008 returns `HTTP 200` on the primary and `HTTP 503` on replicas, making HAProxy health checks trivial.
 
-**TLS for etcd** — Our etcd cluster uses plain HTTP. In any real environment you
-would generate TLS certificates and configure etcd peers and clients to use HTTPS.
+**TLS for etcd** — Our etcd cluster uses plain HTTP. In any real environment you would generate TLS certificates and configure etcd peers and clients to use HTTPS.
 
-**Barman cron for continuous WAL archiving** — Add `barman cron` to the barman
-user's crontab: `* * * * * /usr/bin/barman cron`. This runs the WAL receiver and
-enforces retention policies automatically.
+**Barman cron for continuous WAL archiving** — Add `barman cron` to the barman user's crontab: `* * * * * /usr/bin/barman cron`. This runs the WAL receiver and enforces retention policies automatically.
 
-**Exploring `pg_rewind`** — After a failover, watch what Patroni does to bring the
-former primary back. Understanding `pg_rewind` helps you diagnose situations where
-re-sync fails.
+**Exploring `pg_rewind`** — After a failover, watch what Patroni does to bring the former primary back. Understanding `pg_rewind` helps you diagnose situations where re-sync fails.
 
-**`synchronous_mode_strict: true`** — Change this setting and observe what happens
-when the sync replica (pg2) goes down. The primary will refuse writes rather than
-degrading to async — a zero-RPO configuration.
+**`synchronous_mode_strict: true`** — Change this setting and observe what happens when the sync replica (pg2) goes down. The primary will refuse writes rather than degrading to async — a zero-RPO configuration.
