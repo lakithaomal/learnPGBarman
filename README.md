@@ -478,6 +478,7 @@ bootstrap:
     maximum_lag_on_failover: 1048576
     synchronous_mode: true
     synchronous_mode_strict: false
+    synchronous_node_count: 1
     postgresql:
       use_pg_rewind: true
       use_slots: true
@@ -535,13 +536,10 @@ tags:
   nofailover: false
   noloadbalance: false
   clonefrom: false
-  nosync: false
 EOF
 ```
 
 ### 7.3 Create the config on pg2
-
-pg2 is the **sync replica** — it has `nosync: false` in its tags, making it eligible to be chosen as the synchronous standby:
 
 ```bash
 # On pg2
@@ -570,6 +568,7 @@ bootstrap:
     maximum_lag_on_failover: 1048576
     synchronous_mode: true
     synchronous_mode_strict: false
+    synchronous_node_count: 1
     postgresql:
       use_pg_rewind: true
       use_slots: true
@@ -627,13 +626,10 @@ tags:
   nofailover: false
   noloadbalance: false
   clonefrom: false
-  nosync: false
 EOF
 ```
 
 ### 7.4 Create the config on pg3
-
-pg3 is the **async replica** — `nosync: true` permanently excludes it from being chosen as the synchronous standby:
 
 ```bash
 # On pg3
@@ -662,6 +658,7 @@ bootstrap:
     maximum_lag_on_failover: 1048576
     synchronous_mode: true
     synchronous_mode_strict: false
+    synchronous_node_count: 1
     postgresql:
       use_pg_rewind: true
       use_slots: true
@@ -719,7 +716,6 @@ tags:
   nofailover: false
   noloadbalance: false
   clonefrom: false
-  nosync: true
 EOF
 ```
 
@@ -735,6 +731,7 @@ EOF
 | `maximum_lag_on_failover` | 1MB | A replica more than 1MB behind the primary cannot be promoted (prevents severe data loss) |
 | `synchronous_mode` | true | Patroni manages `synchronous_standby_names` automatically |
 | `synchronous_mode_strict` | false | If the sync replica goes down, the primary degrades to async rather than refusing writes |
+| `synchronous_node_count` | 1 | How many synchronous standbys Patroni should maintain; Patroni picks which nodes fill those slots dynamically |
 | `use_pg_rewind` | true | Patroni uses `pg_rewind` to re-sync a former primary after failover instead of a full re-clone |
 | `data-checksums` | (initdb flag) | Enables block-level checksums — required for `pg_rewind` to work reliably |
 
@@ -742,8 +739,6 @@ EOF
 
 | Tag | Meaning |
 |-----|---------|
-| `nosync: false` | This node can be promoted to synchronous standby |
-| `nosync: true` | This node is always asynchronous |
 | `nofailover: true` | Patroni will never promote this node to primary |
 | `noloadbalance: true` | HAProxy/load balancers should not route reads to this node |
 
