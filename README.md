@@ -399,31 +399,16 @@ Ubuntu's default repos may not have PostgreSQL 18 yet. The PostgreSQL Global Dev
 
 ```bash
 sudo apt-get install -y curl ca-certificates
-
-# Create the keyring directory
 sudo install -d /usr/share/postgresql-common/pgdg
-
-# Download the signing key
-sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail \
-  https://www.postgresql.org/media/keys/ACCC4CF8.asc
-
-# Add the PGDG apt source
-sudo sh -c 'echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
-  https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
-  > /etc/apt/sources.list.d/pgdg.list'
-
+sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail https://www.postgresql.org/media/keys/ACCC4CF8.asc
+sudo sh -c 'echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
 sudo apt-get update
 ```
 
 ### 6.2 Install packages
 
 ```bash
-sudo apt-get install -y \
-  postgresql-18 \
-  postgresql-client-18 \
-  patroni \
-  python3-etcd3 \
-  barman-cli
+sudo apt-get install -y postgresql-18 postgresql-client-18 patroni python3-etcd3 barman-cli
 ```
 
 **What each package does:**
